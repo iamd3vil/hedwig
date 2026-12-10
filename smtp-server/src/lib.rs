@@ -3,6 +3,7 @@
 
 use subtle::ConstantTimeEq;
 
+pub mod admin;
 pub mod callbacks;
 pub mod config;
 pub mod dkim;

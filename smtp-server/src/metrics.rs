@@ -324,6 +324,27 @@ pub fn observe_dkim_sign_latency(duration: Duration) {
     METRICS.dkim_sign_latency.observe(duration.as_secs_f64());
 }
 
+/// Lifetime delivery counters since process start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct DeliveryTotals {
+    pub received: u64,
+    pub sent: u64,
+    pub deferred: u64,
+    pub bounced: u64,
+    pub dropped: u64,
+}
+
+/// Current values of the delivery counters, for the admin API.
+pub fn delivery_totals() -> DeliveryTotals {
+    DeliveryTotals {
+        received: METRICS.emails_received.get(),
+        sent: METRICS.emails_sent.get(),
+        deferred: METRICS.emails_deferred.get(),
+        bounced: METRICS.emails_bounced.get(),
+        dropped: METRICS.emails_dropped.get(),
+    }
+}
+
 /// Records that we accepted an email from a client.
 pub fn email_received() {
     METRICS.emails_received.inc();

@@ -360,6 +360,7 @@ mod tests {
                 rate_limits: None,
                 metrics: None,
                 health: None,
+                admin: None,
                 queue_buffer: None,
                 max_connections: None,
                 max_message_size: None,

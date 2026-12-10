@@ -34,6 +34,11 @@ bind = "0.0.0.0:9090"
 [server.health]
 bind = "0.0.0.0:8080"
 
+# Optional read-only admin console. A non-loopback bind requires
+# [server.admin.auth] (username, password); put TLS in front of it.
+[server.admin]
+bind = "127.0.0.1:9091"
+
 # Configure multiple listeners - each can be plaintext or TLS
 # Standard SMTP port (plaintext)
 [[server.listeners]]

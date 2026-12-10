@@ -52,6 +52,7 @@ pub struct CfgServer {
     pub rate_limits: Option<CfgRateLimits>,
     pub metrics: Option<CfgMetrics>,
     pub health: Option<CfgHealth>,
+    pub admin: Option<CfgAdmin>,
     pub queue_buffer: Option<usize>,
     pub max_connections: Option<usize>,
     pub max_message_size: Option<usize>,
@@ -211,6 +212,14 @@ pub struct CfgMetrics {
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct CfgHealth {
     pub bind: String,
+}
+
+/// Optional read-only admin console and JSON API.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct CfgAdmin {
+    pub bind: String,
+    /// HTTP basic auth. Required unless `bind` is a loopback address.
+    pub auth: Option<CfgAuth>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]

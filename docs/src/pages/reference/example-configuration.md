@@ -71,6 +71,10 @@ bind = "0.0.0.0:9090"
 [server.health]
 bind = "0.0.0.0:8080"
 
+# Read-only admin console (auth required off loopback)
+[server.admin]
+bind = "127.0.0.1:9091"
+
 # Storage
 [storage]
 storage_type = "fs"

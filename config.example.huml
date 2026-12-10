@@ -34,6 +34,8 @@ server::
     bind: "0.0.0.0:9090"
   health::
     bind: "0.0.0.0:8080"
+  admin::
+    bind: "127.0.0.1:9091"
   helo_hostname: "mail.example.com"
   hostname: "mx.example.com"
   outbound_local: false
