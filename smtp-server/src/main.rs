@@ -4,7 +4,7 @@ use hedwig::config::CfgStorage;
 use hedwig::mta_sts::refresher;
 use hedwig::storage::{fs_storage::FileSystemStorage, Status, Storage};
 use hedwig::worker::{deferred_worker::DeferredWorker, Job};
-use hedwig::{callbacks, config, dkim, health, logqueue, metrics, queue_cli, worker};
+use hedwig::{admin, callbacks, config, dkim, health, logqueue, metrics, queue_cli, worker};
 use miette::{miette, Context, IntoDiagnostic, Result};
 use smtp::{MaybeTlsStream, SmtpServer, SmtpStream};
 use std::sync::Arc;
@@ -121,6 +121,15 @@ async fn run_server(config_path: &str) -> Result<()> {
             .wrap_err("invalid metrics bind address")?;
         metrics::spawn_metrics_server(addr);
     }
+    // Checked now so a bad admin config fails before the spool is opened;
+    // the console starts once the queue is running.
+    let admin_addr = cfg
+        .server
+        .admin
+        .as_ref()
+        .map(admin::bind_addr)
+        .transpose()?;
+    let started_at_ms = chrono::Utc::now().timestamp_millis();
     // Initialize the work queue that powers outbound processing. Closing these channels
     // later is the cue for workers to stop draining jobs.
     let queue_buffer = cfg.server.queue_buffer.unwrap_or(1000);
@@ -241,6 +250,9 @@ async fn run_server(config_path: &str) -> Result<()> {
         JoinHandle<()>,
     )> = None;
 
+    // Dispatcher handle for the admin console (log backend only).
+    let mut admin_queue: Option<logqueue::dispatcher::DispatcherHandle> = None;
+
     let (callbacks, worker_handles, mta_sts_resolver) = if is_log_backend {
         let qcfg = cfg.queue();
         qcfg.validate(max_message_size)
@@ -308,6 +320,8 @@ async fn run_server(config_path: &str) -> Result<()> {
         .map_err(miette::Report::new)
         .wrap_err("error starting log-queue dispatcher")?;
 
+        admin_queue = Some(dispatcher_handle.clone());
+
         let worker_count = cfg.server.workers.unwrap_or(1).max(1);
         let max_retries = cfg.server.max_retries.unwrap_or(5);
         let mut handles = Vec::new();
@@ -365,6 +379,22 @@ async fn run_server(config_path: &str) -> Result<()> {
             .unwrap_or_else(|| String::from("localhost"))
     });
     info!("Inbound SMTP hostname: {}", smtp_hostname);
+    if let (Some(addr), Some(admin_cfg)) = (admin_addr, &cfg.server.admin) {
+        admin::spawn_admin_server(
+            addr,
+            admin_cfg.auth.clone(),
+            admin::api::ServerInfo {
+                version: env!("CARGO_PKG_VERSION"),
+                hostname: smtp_hostname.clone(),
+                started_at_ms,
+                storage: cfg.storage.storage_type.clone(),
+                outbound: !cfg.server.disable_outbound.unwrap_or(false),
+                workers: cfg.server.workers.unwrap_or(1).max(1),
+            },
+            admin_queue.take(),
+            shutdown_token.clone(),
+        );
+    }
     let smtp_server = SmtpServer::new(callbacks, auth_enabled)
         .with_max_message_size(max_message_size)
         .with_cmd_timeout(cmd_timeout)

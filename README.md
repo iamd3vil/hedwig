@@ -24,6 +24,7 @@
 - TLS/STARTTLS support with multiple listeners
 - Per-domain rate limiting
 - Prometheus metrics and health checks
+- Read-only web console for the live queue
 - Domain-based sender/recipient filtering
 
 ## Docs

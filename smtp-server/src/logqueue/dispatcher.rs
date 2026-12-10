@@ -154,6 +154,65 @@ impl Drop for Claim {
 }
 
 type ClaimWaiter = oneshot::Sender<Option<Claim>>;
+type SnapshotWaiter = oneshot::Sender<QueueSnapshot>;
+
+/// Point-in-time, read-only copy of the dispatcher's scheduling state, for
+/// operator tooling (the admin API). Envelopes and errors are shared with
+/// the live jobs, so taking one costs a `Vec` and some refcount bumps.
+#[derive(Debug, Clone)]
+pub struct QueueSnapshot {
+    pub jobs: Vec<JobView>,
+    pub shards: Vec<ShardView>,
+    pub max_tracked_jobs: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct JobView {
+    pub id: MessageId,
+    pub state: JobViewState,
+    pub attempts: u32,
+    /// Enqueue time. For deferred jobs recovered from a checkpoint this is
+    /// the due time until the payload header has been read.
+    pub enqueue_ms: i64,
+    pub location: JobLocation,
+    /// `(sender, all recipients)` once the payload header has been read.
+    pub envelope: Option<(Arc<str>, Arc<[String]>)>,
+    /// Recipients still to deliver after a partial delivery; `None` means
+    /// the full envelope.
+    pub remaining: Option<Arc<[String]>>,
+    pub last_error: Option<Arc<str>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobViewState {
+    Ready,
+    InFlight,
+    /// A persisted retry after a failed attempt.
+    Deferred {
+        due_ms: i64,
+    },
+    /// An in-memory rate-limit hold.
+    Throttled {
+        due_ms: i64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ShardView {
+    pub shard: u16,
+    pub dir: PathBuf,
+    /// Payload segments on disk: sealed ones plus the active one.
+    pub segments: usize,
+    pub sealed_segments: usize,
+    /// Committed bytes of records not yet delivered or bounced, across
+    /// sealed segments and the active one.
+    pub live_bytes: u64,
+    /// Dead bytes in sealed segments: what GC and compaction can reclaim.
+    /// Dead records in the active segment wait for it to seal.
+    pub reclaimable_bytes: u64,
+    /// Committed bytes discovery has not scanned yet.
+    pub lag_bytes: u64,
+}
 
 /// Open segment readers shared by the worker-facing handle and the
 /// dispatcher (which evicts entries when it deletes a segment). An open
@@ -165,6 +224,7 @@ type WorkerReaderCache = Arc<std::sync::Mutex<HashMap<(u16, u64), Arc<SegmentRea
 #[derive(Clone)]
 pub struct DispatcherHandle {
     claim_tx: mpsc::Sender<ClaimWaiter>,
+    snapshot_tx: mpsc::Sender<SnapshotWaiter>,
     shard_dirs: Arc<Vec<PathBuf>>,
     readers: WorkerReaderCache,
 }
@@ -176,6 +236,46 @@ impl DispatcherHandle {
         let (tx, rx) = oneshot::channel();
         self.claim_tx.send(tx).await.ok()?;
         rx.await.ok().flatten()
+    }
+
+    /// A read-only copy of the scheduling state. `None` once the dispatcher
+    /// has stopped.
+    pub async fn snapshot(&self) -> Option<QueueSnapshot> {
+        let (tx, rx) = oneshot::channel();
+        self.snapshot_tx.send(tx).await.ok()?;
+        rx.await.ok()
+    }
+
+    /// Read a job's envelope and enqueue time from its payload header
+    /// (blocking I/O runs on a blocking task). For jobs whose snapshot has
+    /// no envelope yet; the identity check matches [`Self::read_body`].
+    pub async fn read_envelope(
+        &self,
+        message_id: MessageId,
+        location: JobLocation,
+    ) -> Result<(String, Vec<String>, i64), QueueError> {
+        let key = (location.shard, location.segment);
+        let cached = self.readers.lock().unwrap().get(&key).cloned();
+        let dir = self.shard_dirs[location.shard as usize].clone();
+        tokio::task::spawn_blocking(move || {
+            let reader = match cached {
+                Some(r) => r,
+                None => Arc::new(open_segment_reader(&dir, location.segment)?),
+            };
+            let header = reader.read_header_at(location.offset, super::record::MAX_RECORD_LEN)?;
+            if header.message_id != message_id {
+                return Err(QueueError::CorruptRecord {
+                    offset: location.offset,
+                    reason: format!(
+                        "record at {location:?} belongs to {}, not to job {message_id}",
+                        header.message_id
+                    ),
+                });
+            }
+            Ok((header.sender, header.recipients, header.enqueue_ms))
+        })
+        .await
+        .expect("read_envelope task panicked")
     }
 
     /// Read and verify a message body by its location (blocking I/O runs on
@@ -251,7 +351,7 @@ struct Job {
     /// Remaining recipients when a partial delivery has happened; `None`
     /// means the full envelope from the payload header.
     remaining: Option<Arc<[String]>>,
-    last_error: Option<String>,
+    last_error: Option<Arc<str>>,
     /// Envelope cache filled on first dispatch (sender, all recipients).
     envelope: Option<(Arc<str>, Arc<[String]>)>,
     state: JobState,
@@ -276,6 +376,19 @@ struct ShardRuntime {
 }
 
 impl ShardRuntime {
+    /// Committed bytes the discovery cursor has not scanned yet.
+    fn discovery_lag(&self, chain: &[super::writer::SegmentHead]) -> u64 {
+        let (cursor_seg, cursor_off) = self.cursor.unwrap_or((0, 0));
+        chain
+            .iter()
+            .map(|head| match head.segment.cmp(&cursor_seg) {
+                std::cmp::Ordering::Greater => head.committed,
+                std::cmp::Ordering::Equal => head.committed.saturating_sub(cursor_off),
+                std::cmp::Ordering::Less => 0,
+            })
+            .sum()
+    }
+
     fn reader(&mut self, segment: u64) -> Result<&SegmentReader, QueueError> {
         if !self.readers.contains_key(&segment) {
             let r = open_segment_reader(&self.dir, segment)?;
@@ -351,6 +464,7 @@ impl Dispatcher {
         cancel: CancellationToken,
     ) -> Result<(DispatcherHandle, tokio::task::JoinHandle<()>), QueueError> {
         let (claim_tx, claim_rx) = mpsc::channel(1024);
+        let (snapshot_tx, snapshot_rx) = mpsc::channel(8);
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let (cp_tx, cp_rx) = mpsc::unbounded_channel();
 
@@ -363,6 +477,7 @@ impl Dispatcher {
         let worker_readers: WorkerReaderCache = Arc::default();
         let handle = DispatcherHandle {
             claim_tx,
+            snapshot_tx,
             shard_dirs,
             readers: Arc::clone(&worker_readers),
         };
@@ -402,7 +517,7 @@ impl Dispatcher {
             dispatcher.checkpoint_shard_sync(i)?;
         }
 
-        let task = tokio::spawn(dispatcher.run(claim_rx, events_rx, cp_rx, cancel));
+        let task = tokio::spawn(dispatcher.run(claim_rx, snapshot_rx, events_rx, cp_rx, cancel));
         Ok((handle, task))
     }
 
@@ -445,7 +560,7 @@ impl Dispatcher {
                     // ordering once it re-enters ready.
                     enqueue_ms: d.next_attempt_ms,
                     remaining: Some(Arc::from(d.remaining_recipients)),
-                    last_error: Some(d.last_error),
+                    last_error: Some(Arc::from(d.last_error)),
                     envelope: None,
                     state: JobState::Delayed {
                         due_ms: d.next_attempt_ms,
@@ -481,6 +596,7 @@ impl Dispatcher {
     async fn run(
         mut self,
         mut claim_rx: mpsc::Receiver<ClaimWaiter>,
+        mut snapshot_rx: mpsc::Receiver<SnapshotWaiter>,
         mut events_rx: mpsc::UnboundedReceiver<WorkerEvent>,
         mut cp_rx: mpsc::UnboundedReceiver<(u16, Result<(), QueueError>)>,
         cancel: CancellationToken,
@@ -529,6 +645,10 @@ impl Dispatcher {
 
                 Some(waiter) = claim_rx.recv() => {
                     self.waiting.push_back(waiter);
+                }
+
+                Some(waiter) = snapshot_rx.recv() => {
+                    let _ = waiter.send(self.snapshot());
                 }
 
                 _ = discovery_wake.notified() => {
@@ -1026,7 +1146,7 @@ impl Dispatcher {
                 if let Some(job) = self.jobs.get_mut(&id) {
                     job.attempts = attempts;
                     job.remaining = Some(Arc::from(remaining_recipients));
-                    job.last_error = Some(last_error);
+                    job.last_error = Some(Arc::from(last_error));
                     job.state = JobState::Delayed {
                         due_ms: next_attempt_ms,
                         persisted: true,
@@ -1334,16 +1454,7 @@ impl Dispatcher {
         let mut total = 0u64;
         let mut sealed = 0i64;
         for shard in &self.shards {
-            // Discovery lag: committed bytes the cursor has not scanned yet.
-            let mut lag = 0u64;
-            let (cursor_seg, cursor_off) = shard.cursor.unwrap_or((0, 0));
-            for head in shard.shared.chain() {
-                if head.segment > cursor_seg {
-                    lag += head.committed;
-                } else if head.segment == cursor_seg {
-                    lag += head.committed.saturating_sub(cursor_off);
-                }
-            }
+            let lag = shard.discovery_lag(&shard.shared.chain());
             crate::metrics::logqueue_dispatcher_lag_bytes_set(shard.shard, lag as i64);
             for stats in shard.stats.values() {
                 dead += stats.dead_bytes;
@@ -1360,6 +1471,70 @@ impl Dispatcher {
             if let Ok(free) = super::spool::disk_free_bytes(&shard.dir) {
                 crate::metrics::logqueue_disk_free_bytes_set(free);
             }
+        }
+    }
+
+    fn snapshot(&self) -> QueueSnapshot {
+        let jobs = self
+            .jobs
+            .iter()
+            .map(|(&id, job)| JobView {
+                id,
+                state: match job.state {
+                    JobState::Ready => JobViewState::Ready,
+                    JobState::InFlight(_) => JobViewState::InFlight,
+                    JobState::Delayed {
+                        due_ms,
+                        persisted: true,
+                    } => JobViewState::Deferred { due_ms },
+                    JobState::Delayed {
+                        due_ms,
+                        persisted: false,
+                    } => JobViewState::Throttled { due_ms },
+                },
+                attempts: job.attempts,
+                enqueue_ms: job.enqueue_ms,
+                location: job.location,
+                envelope: job.envelope.clone(),
+                remaining: job.remaining.clone(),
+                last_error: job.last_error.clone(),
+            })
+            .collect();
+        let shards = self
+            .shards
+            .iter()
+            .map(|shard| {
+                let chain = shard.shared.chain();
+                let (mut sealed_segments, mut live_bytes, mut reclaimable_bytes) = (0, 0, 0);
+                for stats in shard.stats.values() {
+                    // A segment's size is recorded once it is sealed.
+                    if stats.total_bytes > 0 {
+                        sealed_segments += 1;
+                        live_bytes += stats.total_bytes.saturating_sub(stats.dead_bytes);
+                        reclaimable_bytes += stats.dead_bytes;
+                    }
+                }
+                let mut active_segments = 0;
+                for head in chain.iter().filter(|h| !h.sealed) {
+                    active_segments += 1;
+                    let dead = shard.stats.get(&head.segment).map_or(0, |s| s.dead_bytes);
+                    live_bytes += head.committed.saturating_sub(dead);
+                }
+                ShardView {
+                    shard: shard.shard,
+                    dir: shard.dir.clone(),
+                    segments: sealed_segments + active_segments,
+                    sealed_segments,
+                    live_bytes,
+                    reclaimable_bytes,
+                    lag_bytes: shard.discovery_lag(&chain),
+                }
+            })
+            .collect();
+        QueueSnapshot {
+            jobs,
+            shards,
+            max_tracked_jobs: self.config.max_tracked_jobs,
         }
     }
 
@@ -1386,7 +1561,7 @@ impl Dispatcher {
                     attempts: job.attempts,
                     next_attempt_ms: due_ms,
                     remaining_recipients: job.remaining.as_deref().unwrap_or_default().to_vec(),
-                    last_error: job.last_error.clone().unwrap_or_default(),
+                    last_error: job.last_error.as_deref().unwrap_or_default().to_string(),
                 }),
                 // Ready, in-flight, and rate-limit holds all restart as
                 // ready.
@@ -1686,6 +1861,76 @@ mod tests {
         cancel.cancel();
         task.await.unwrap();
         writers.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_reports_each_job_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = start(
+            dir.path(),
+            Arc::new(NoRateGate),
+            DispatcherConfig::default(),
+        );
+        let append = h.writers.handle();
+        for seq in 1..=3 {
+            let rcpt = format!("r{seq}@example.com");
+            append
+                .append(message_to(seq, &[&rcpt, "x@example.org"]))
+                .await
+                .unwrap();
+        }
+
+        let deferred = h.handle.claim().await.unwrap();
+        let deferred_id = deferred.job.message_id;
+        let deferred_loc = deferred.job.location;
+        deferred.report(JobOutcome::Deferred {
+            next_attempt_ms: now_ms() + 60_000,
+            remaining_recipients: vec!["x@example.org".into()],
+            error: "451 greylisted".into(),
+        });
+        let throttled = h.handle.claim().await.unwrap();
+        let throttled_id = throttled.job.message_id;
+        throttled.report(JobOutcome::RateLimited {
+            retry_after: Duration::from_secs(60),
+        });
+        let inflight = h.handle.claim().await.unwrap();
+
+        // Outcomes reach the dispatcher before a later snapshot request
+        // (the run loop drains worker events first).
+        let snap = h.handle.snapshot().await.unwrap();
+        assert_eq!(snap.jobs.len(), 3);
+        assert_eq!(snap.shards.len(), 1);
+        let by_id = |id| snap.jobs.iter().find(|j| j.id == id).unwrap();
+
+        let d = by_id(deferred_id);
+        assert!(matches!(d.state, JobViewState::Deferred { .. }));
+        assert_eq!(d.attempts, 1);
+        assert_eq!(d.last_error.as_deref(), Some("451 greylisted"));
+        assert_eq!(
+            d.remaining.as_deref(),
+            Some(&["x@example.org".to_string()][..])
+        );
+        assert_eq!(d.envelope.as_ref().unwrap().1.len(), 2);
+
+        let t = by_id(throttled_id);
+        assert!(matches!(t.state, JobViewState::Throttled { .. }));
+        assert_eq!(t.attempts, 0);
+
+        assert_eq!(by_id(inflight.job.message_id).state, JobViewState::InFlight);
+
+        let (sender, recipients, enqueue_ms) = h
+            .handle
+            .read_envelope(deferred_id, deferred_loc)
+            .await
+            .unwrap();
+        assert_eq!(sender, "sender@example.com");
+        assert_eq!(recipients, ["r1@example.com", "x@example.org"]);
+        assert_eq!(enqueue_ms, d.enqueue_ms);
+
+        inflight.report(JobOutcome::Delivered {
+            response: "250 ok".into(),
+        });
+        stop(h).await;
     }
 
     #[tokio::test]

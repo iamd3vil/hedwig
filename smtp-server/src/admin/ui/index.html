@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Hedwig</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><rect x="6" y="6" width="52" height="52" rx="14" class="mark-bg"/><path d="M16 22h32v20H16z" class="mark-env"/><path d="M16 22l16 12 16-12" class="mark-flap"/><circle cx="48" cy="18" r="6" class="mark-dot"/></svg>
+    <span class="wordmark">Hedwig</span>
+    <span class="server-meta" id="server-meta"></span>
+  </div>
+  <div class="live">
+    <span class="live-status" id="live-status" data-state="connecting"><span class="dot"></span><span id="live-text">Connecting</span></span>
+    <button type="button" class="btn" id="pause">Pause</button>
+  </div>
+</header>
+
+<main>
+  <section class="kpis" aria-label="Queue">
+    <div class="kpi" data-tone="ready"><span class="kpi-label">Ready</span><span class="kpi-value" id="kpi-ready">–</span><span class="kpi-sub" id="kpi-ready-sub"></span></div>
+    <div class="kpi" data-tone="inflight"><span class="kpi-label">In flight</span><span class="kpi-value" id="kpi-inflight">–</span><span class="kpi-sub" id="kpi-inflight-sub"></span></div>
+    <div class="kpi" data-tone="deferred"><span class="kpi-label">Deferred</span><span class="kpi-value" id="kpi-deferred">–</span><span class="kpi-sub" id="kpi-deferred-sub"></span></div>
+    <div class="kpi" data-tone="throttled"><span class="kpi-label">Throttled</span><span class="kpi-value" id="kpi-throttled">–</span><span class="kpi-sub" id="kpi-throttled-sub"></span></div>
+  </section>
+
+  <section class="grid">
+    <article class="card throughput">
+      <header class="card-head"><h2>Throughput</h2><span class="card-note">per minute</span></header>
+      <div class="rates" id="rates"></div>
+      <div class="spark" id="spark"></div>
+    </article>
+
+    <article class="card">
+      <header class="card-head"><h2>Destinations</h2><span class="card-note">queued recipients</span></header>
+      <ol class="domains" id="domains"></ol>
+    </article>
+
+    <article class="card">
+      <header class="card-head"><h2>Storage</h2><span class="card-note" id="storage-note"></span></header>
+      <div id="storage"></div>
+    </article>
+  </section>
+
+  <section class="card queue" aria-label="Messages">
+    <header class="queue-head">
+      <div class="tabs" role="tablist" id="tabs">
+        <button type="button" role="tab" data-state="all" aria-selected="true">All <span class="count"></span></button>
+        <button type="button" role="tab" data-state="ready">Ready <span class="count"></span></button>
+        <button type="button" role="tab" data-state="inflight">In flight <span class="count"></span></button>
+        <button type="button" role="tab" data-state="deferred">Deferred <span class="count"></span></button>
+        <button type="button" role="tab" data-state="throttled">Throttled <span class="count"></span></button>
+      </div>
+      <label class="search">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="M13 13l4 4"/></svg>
+        <input type="search" id="search" placeholder="Search ID, sender or recipient" autocomplete="off" spellcheck="false">
+        <kbd>/</kbd>
+      </label>
+    </header>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Message</th><th>From</th><th>To</th><th>State</th><th class="num">Tries</th><th class="num">Age</th><th class="num">Next try</th><th>Last error</th></tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <footer class="pager" id="pager">
+      <span id="pager-text"></span>
+      <span>
+        <button type="button" class="btn" id="prev">Previous</button>
+        <button type="button" class="btn" id="next">Next</button>
+      </span>
+    </footer>
+  </section>
+</main>
+
+<aside class="drawer" id="drawer" aria-hidden="true">
+  <div class="drawer-scrim" id="drawer-scrim"></div>
+  <div class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+    <header class="drawer-head">
+      <h2 id="drawer-title">Message</h2>
+      <button type="button" class="btn icon" id="drawer-close" aria-label="Close">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 5l10 10M15 5L5 15"/></svg>
+      </button>
+    </header>
+    <div class="drawer-body" id="drawer-body"></div>
+  </div>
+</aside>
+</body>
+</html>
